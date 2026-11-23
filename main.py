@@ -89,7 +89,8 @@ def main(show_errors=True):
             panel = ttk.Frame(body)
             self.panel = panel
             panel.pack(side="left", fill="both", expand=True)
-            ttk.Button(panel, text="2. 框选完整游戏画面", command=self.prepare_crop).pack(fill="x", pady=5)
+            self.crop_button = ttk.Button(panel, text="2. 框选完整游戏画面", command=self.prepare_crop)
+            self.crop_button.pack(fill="x", pady=5)
             ttk.Label(panel, text="完整选中游戏，包括底部游戏栏；排除模拟器\n标题栏、侧边工具栏及游戏外侧黑边。", wraplength=400).pack(anchor="w", pady=4)
             ttk.Button(panel, text="查看框选示例", command=self.show_crop_example).pack(anchor="w", pady=(0, 3))
             self.crop_status = tk.StringVar(value="尚未框选")
@@ -106,6 +107,7 @@ def main(show_errors=True):
             tabs.add(recording, text="录制")
             self.settings_widgets = []
             self.dry = tk.BooleanVar(value=self.cfg["dry_run"])
+            self.input_test = tk.BooleanVar(value=False)
             self.continuous = tk.BooleanVar(value=self.cfg["continuous_fishing"])
             self.adaptive = tk.BooleanVar(value=self.cfg["adaptive_latency"])
             self.calibrate = tk.BooleanVar(value=False)
@@ -127,6 +129,14 @@ def main(show_errors=True):
                 widget = ttk.Checkbutton(options, text=label, variable=var, command=cmd)
                 widget.pack(anchor="w", pady=3)
                 self.settings_widgets.append(widget)
+                if var is self.dry:
+                    self.dry_widget = widget
+            input_test = ttk.Checkbutton(options, text="仅发送空格（不截图、不识别）",
+                                        variable=self.input_test, command=self.update_input_test_mode)
+            input_test.pack(anchor="w", pady=3)
+            self.settings_widgets.append(input_test)
+            ttk.Label(options, text="按键测试每秒发送一次，无需框选；不判断游戏画面，需手动暂停。",
+                      wraplength=440, foreground="#555555").pack(anchor="w", pady=(0, 4))
             fields = [(options, "capture_every_n_frames", "每多少帧截图一次（1～60）"),
                       (options, "max_casts", "单次最多下钩次数"),
                       (options, "max_session_minutes", "单次最长运行（分钟）"),
@@ -165,7 +175,8 @@ def main(show_errors=True):
                 self.settings_widgets.append(combo)
             ttk.Label(settings, text=f'结果页重试间隔：{self.cfg["result_retry_s"]:g}秒 ± {self.cfg["result_retry_jitter_ms"]:g}毫秒', wraplength=490).pack(anchor="w", pady=3)
             ttk.Label(settings, text="修改设置前请停止监测。", wraplength=490).pack(anchor="w", pady=3)
-            ttk.Button(recording, text="3秒后录制15秒手动操作", command=self.record).pack(fill="x", pady=5)
+            self.record_button = ttk.Button(recording, text="3秒后录制15秒手动操作", command=self.record)
+            self.record_button.pack(fill="x", pady=5)
             ttk.Label(recording, text="先开启监测，再点击录制并切回模拟器。\n录制期间手动钓鱼，自动按键暂停。\n录像和时间戳保存在recordings文件夹。", wraplength=490).pack(anchor="w", pady=5)
             self.update_limits()
             self.start_button = ttk.Button(panel, text="3. 应用设置并开启监测", command=self.start)
@@ -185,6 +196,7 @@ def main(show_errors=True):
             ttk.Label(panel, textvariable=self.state, wraplength=400, font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", pady=(7,3))
             ttk.Label(panel, textvariable=self.detail, wraplength=400).pack(anchor="w", pady=3)
             self.refresh()
+            self.update_input_test_mode()
             root.after(50, self.poll)
 
         def restore_speed(self):
@@ -198,6 +210,8 @@ def main(show_errors=True):
                 messagebox.showerror("无法保存速度",str(exc))
 
         def toggle_preview(self):
+            if self.input_test.get():
+                return
             shown = not self.preview_shown.get()
             self.preview_shown.set(shown)
             self.preview_button.configure(text="隐藏预览" if shown else "显示预览")
@@ -242,13 +256,29 @@ def main(show_errors=True):
                 messagebox.showerror("无法显示示例", str(exc))
 
         def update_limits(self):
-            disabled = self.continuous.get() or self.runtime is not None
+            disabled = self.continuous.get() or self.input_test.get() or self.runtime is not None
             for key in ("max_casts", "max_session_minutes"):
                 self.entries[key].configure(state="disabled" if disabled else "normal")
 
+        def update_input_test_mode(self):
+            test, locked = self.input_test.get(), self.runtime is not None
+            if test:
+                self.dry.set(False)
+                self.preview.configure(image="", text="按键测试：不截图、不识别")
+                self.preview.image = None
+            self.dry_widget.configure(state="disabled" if test or locked else "normal")
+            self.crop_button.configure(state="disabled" if test or locked else "normal")
+            self.entries["capture_every_n_frames"].configure(state="disabled" if test or locked else "normal")
+            self.preview_button.configure(state="disabled" if test else "normal")
+            self.record_button.configure(state="disabled" if test else "normal")
+            self.start_button.configure(text="3. 应用设置并准备测试" if test else "3. 应用设置并开启监测")
+            self.update_limits()
+            self.update_hotkey_hint()
+
         def update_hotkey_hint(self):
             self.hotkey_hint.set(f'切回模拟器后：{self.cfg["toggle_hotkey"]} 开始／暂停\n'
-                                 f'{self.cfg["pause_hotkey"]} 紧急暂停 · {self.cfg["snapshot_hotkey"]} 保存截图')
+                                 f'{self.cfg["pause_hotkey"]} 紧急暂停 · '+
+                                 ("测试模式不截图" if self.input_test.get() else f'{self.cfg["snapshot_hotkey"]} 保存截图'))
 
         def lock_settings(self, locked):
             for widget in self.settings_widgets:
@@ -257,7 +287,7 @@ def main(show_errors=True):
             self.emulator_combo.configure(state="disabled" if locked else "readonly")
             self.other_windows.configure(state="disabled" if locked else "normal")
             self.start_button.configure(state="disabled" if locked else "normal")
-            self.update_limits()
+            self.update_input_test_mode()
 
         def selected_emulator(self):
             return next(key for key, label in EMULATORS.items() if label == self.emulator.get())
@@ -310,6 +340,8 @@ def main(show_errors=True):
             self.crop_status.set("已载入同窗口、同尺寸的框选；请核对预览" if self.profile else "尚未框选")
 
         def prepare_crop(self):
+            if self.input_test.get():
+                return
             if self.runtime:
                 messagebox.showinfo("请先停止", "框选前请先停止监测。")
                 return
@@ -380,19 +412,25 @@ def main(show_errors=True):
             if self.runtime:
                 messagebox.showinfo("请先停止", "应用新设置前先点“停止监测”，然后重新开始。")
                 return
-            if not self.hwnd or not self.profile:
+            if not self.hwnd:
+                messagebox.showinfo("先选窗口", "请先选择模拟器窗口。")
+                return
+            if not self.input_test.get() and not self.profile:
                 messagebox.showinfo("先框选", "请先选择模拟器窗口并框选完整游戏画面。")
                 return
             try:
                 cfg = dict(self.cfg)
                 cfg["emulator_type"] = self.selected_emulator()
                 cfg["dry_run"] = self.dry.get()
+                cfg["input_test_mode"] = self.input_test.get()
                 cfg["continuous_fishing"] = self.continuous.get()
                 cfg["timing_mode"] = "phase"
                 cfg["adaptive_latency"] = self.adaptive.get()
-                cfg["calibrate_speed"] = self.calibrate.get()
+                cfg["calibrate_speed"] = self.calibrate.get() and not cfg["input_test_mode"]
                 cfg["show_preview"] = self.preview_shown.get()
                 for key,var in self.values.items():
+                    if cfg["input_test_mode"]:
+                        continue
                     if cfg["continuous_fishing"] and key in ("max_casts", "max_session_minutes"):
                         continue
                     cfg[key] = float(var.get())
@@ -404,9 +442,10 @@ def main(show_errors=True):
                 self.runtime.thread.start()
                 self.lock_settings(True)
                 self.update_hotkey_hint()
-                self.launch_button.configure(state="normal", text="4. 3秒后启动观察" if cfg["dry_run"] else "4. 3秒后启动钓鱼")
-                self.control_status.set("仅监测 · 尚未启动钓鱼")
-                self.notice.set(f'监测已开启；切回模拟器按{cfg["toggle_hotkey"]}，或点击第4步并切回模拟器。')
+                launch_text = "4. 3秒后启动测试" if cfg["input_test_mode"] else "4. 3秒后启动观察" if cfg["dry_run"] else "4. 3秒后启动钓鱼"
+                self.launch_button.configure(state="normal", text=launch_text)
+                self.control_status.set("按键测试 · 待启动" if cfg["input_test_mode"] else "仅监测 · 尚未启动钓鱼")
+                self.notice.set(f'设置已应用；切回模拟器按{cfg["toggle_hotkey"]}，或点击第4步并切回模拟器。')
             except Exception as exc:
                 messagebox.showerror("无法开始", str(exc))
 
@@ -425,11 +464,13 @@ def main(show_errors=True):
                 self.runtime.command("pause")
 
         def update_control(self, data):
-            mode = "只观察，不按空格" if data["dry_run"] else "自动按空格"
+            mode = "仅发送空格测试" if data.get("input_test_mode") else "只观察，不按空格" if data["dry_run"] else "自动按空格"
             phase = "等待3秒启动" if data.get("pending") else ("运行中" if data["active"] else "已暂停")
             self.control_status.set(f"{mode} · {phase}")
 
         def record(self):
+            if self.input_test.get():
+                return
             if self.runtime:
                 self.runtime.command("pause")
                 target = self.runtime
@@ -449,6 +490,10 @@ def main(show_errors=True):
                         elif kind == "control":
                             self.update_control(data)
                             self.notice.set(data["reason"])
+                        elif kind == "input_test":
+                            phase = "待启动" if data["pending"] else "运行中" if data["active"] else "已暂停"
+                            self.state.set(f"仅发送空格测试 · {phase}")
+                            self.detail.set(f'{data["status"]}\n截图与识别：已关闭 · 每秒最多一次\n本次启动已发送 {data["sent"]} 次（不代表游戏已响应）')
                         elif kind == "frame":
                             frame,info = data
                             if self.preview_shown.get() and frame is not None:

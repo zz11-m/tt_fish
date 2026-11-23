@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: GPL-3.0-only
-__version__ = "1.6.1"
+__version__ = "1.6.3"
 TRIAL_BUILD = False

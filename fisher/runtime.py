@@ -25,6 +25,10 @@ def timestamp():
 class Runtime:
     def __init__(self, win, hwnd, profile, cfg):
         self.win, self.hwnd, self.profile, self.cfg = win, hwnd, profile, dict(cfg)
+        self.input_test_mode = self.cfg.get("input_test_mode", False)
+        self.test_sent_count = 0
+        self.next_test_at = None
+        self.test_status = "尚未发送空格"
         self.commands = queue.Queue()
         self.messages = queue.Queue(maxsize=8)
         self.stop = threading.Event()
@@ -37,6 +41,8 @@ class Runtime:
         self.toggle_key = cfg["toggle_hotkey"]
         self.pause_key = cfg["pause_hotkey"]
         self.pause_reason = f"仅监测：切回模拟器按{self.toggle_key}，或点击启动钓鱼"
+        if self.input_test_mode:
+            self.pause_reason = f"按键测试待启动：切回模拟器按{self.toggle_key}，或点击启动测试"
         self.thread = threading.Thread(target=self.run, daemon=False)
         self.recorder = self.record_meta = None
         self.record_until = 0
@@ -81,6 +87,7 @@ class Runtime:
 
     def pause(self, reason, code="manual_pause", cause="pause"):
         self.active = False
+        self.next_test_at = None
         self.pending_hit = None
         self.cancel_input.set()
         self.feedback_samples = 0
@@ -108,7 +115,8 @@ class Runtime:
 
     def publish_control(self):
         self.emit("control", {"active": self.active, "pending": self.pending_start_at is not None,
-                              "dry_run": self.cfg["dry_run"], "reason": self.pause_reason})
+                              "dry_run": self.cfg["dry_run"], "reason": self.pause_reason,
+                              "input_test_mode": self.input_test_mode})
 
     def activate(self, controller, now):
         self.controller=controller
@@ -120,13 +128,19 @@ class Runtime:
         elif not self.win.foreground_matches(self.hwnd):
             self.pause(f"未启动：所选模拟器不在前台。切回模拟器后按{self.toggle_key}")
         else:
-            # 激活前验证窗口尺寸；实际发送空格前仍会再次检查焦点及位置。
+            # 输入测试只验证目标窗口；普通钓鱼还需要有效选区。
             try:
-                self.capture_box()
+                if self.input_test_mode:
+                    if self.cfg["dry_run"]:
+                        raise ValueError("仅发送空格与仅观察不能同时启用")
+                    self.test_window_valid()
+                else:
+                    self.capture_box()
             except (OSError, ValueError) as exc:
                 self.pause(str(exc))
                 return
-            controller.reset(now)
+            if controller is not None:
+                controller.reset(now)
             self.pending_hit = None
             self.cancel_input.clear()
             self.feedback_samples = 0
@@ -138,7 +152,13 @@ class Runtime:
                     self.pause("无法创建测试记录，请检查数据目录权限和磁盘空间")
                     return
             self.active = True
-            self.pause_reason = "观察运行中，不发送空格" if self.cfg["dry_run"] else "自动钓鱼运行中"
+            if self.input_test_mode:
+                self.test_sent_count = 0
+                self.next_test_at = now
+                self.test_status = "等待发送空格"
+                self.pause_reason = "仅发送空格测试运行中，每秒一次；截图与识别已关闭"
+            else:
+                self.pause_reason = "观察运行中，不发送空格" if self.cfg["dry_run"] else "自动钓鱼运行中"
             self.emit("notice", self.pause_reason)
             self.publish_control()
 
@@ -168,6 +188,8 @@ class Runtime:
                     self.publish_control()
             elif cmd == "pause":
                 self.pause(f"已暂停并取消待启动操作；{self.toggle_key}可重新开始")
+            elif cmd in ("snapshot", "record") and self.input_test_mode:
+                self.emit("notice", "仅发送空格模式不提供截图或录制")
             elif cmd == "snapshot" and self.latest is not None:
                 path = DATA_ROOT / "snapshots" / f"game_{timestamp()}.png"
                 write_image(path, self.latest)
@@ -209,6 +231,10 @@ class Runtime:
         log = handler = None
         component, exit_cause = "startup", "stop"
         try:
+            if self.input_test_mode:
+                component = "input_test"
+                self.run_input_test()
+                return
             cv2.setNumThreads(1)
             if TRIAL_BUILD:
                 self.trial = TrialRecorder(DATA_ROOT, self.emit)
@@ -373,6 +399,7 @@ class Runtime:
             self.emit("notice", f"监测已停止：{exc}")
         finally:
             self.active = False
+            self.next_test_at = None
             self.pending_hit = None
             self.pending_start_at = None
             self.close_recording()
@@ -385,6 +412,60 @@ class Runtime:
             if handler:
                 handler.close()
             self.emit("finished", None)
+
+    def test_window_valid(self):
+        """查询窗口是否仍可用，不读取屏幕像素或框选坐标。"""
+        _, _, width, height = self.win.client_box(self.hwnd)
+        if width <= 0 or height <= 0:
+            raise OSError("模拟器窗口不可用")
+        return True
+
+    def publish_input_test(self):
+        self.emit("input_test", {"sent": self.test_sent_count, "status": self.test_status,
+                                 "active": self.active, "pending": self.pending_start_at is not None})
+
+    def send_test_space(self):
+        if not self.active or self.input_cancelled():
+            return
+        try:
+            sent = self.win.tap_space(self.hwnd, self.cfg["key_hold_ms"],
+                                      self.input_cancelled, self.test_window_valid)
+        except OSError as exc:
+            self.test_status = f"空格发送失败：{exc}"
+            self.pause(self.test_status, "input_test_error")
+            return
+        if sent:
+            self.test_sent_count += 1
+            self.test_status = "空格已发送；请观察模拟器是否响应"
+            if getattr(self.win, "interrupted", False):
+                self.pause("按键期间收到停止信号或模拟器失焦，已释放空格并暂停", "input_cancelled")
+            else:
+                # 从调用结束起等待一秒，卡顿后不补发积压按键。
+                self.next_test_at = time.perf_counter() + 1.0
+        else:
+            self.test_status = "本次未发送：窗口焦点或停止状态发生变化"
+            self.pause(self.test_status, "input_cancelled")
+
+    def run_input_test(self):
+        """独立按键循环，不创建截图器、识别器、控制器或轨迹记录。"""
+        self.speed_status = "按键测试：不使用速度或校准参数"
+        self.emit("notice", self.pause_reason)
+        self.publish_control()
+        last_ui = -1.0
+        while not self.stop.is_set():
+            now = time.perf_counter()
+            for cmd in self.hotkeys.poll(self.win.key_down):
+                self.commands.put(cmd)
+            self.process_controls(None, now)
+            if self.active:
+                if not self.win.foreground_matches(self.hwnd):
+                    self.pause(f"模拟器失去前台焦点，已暂停；返回后按{self.toggle_key}重新开始", "focus_lost")
+                elif self.next_test_at is not None and now >= self.next_test_at:
+                    self.send_test_space()
+            if now - last_ui >= .25:
+                self.publish_input_test()
+                last_ui = now
+            self.stop.wait(.01)
 
     def process_pending_hit(self, controller):
         """由控制循环调用，执行期限不依赖下一次截图到达。"""
@@ -448,6 +529,8 @@ class Runtime:
         if self.trial:
             self.trial.input(decision.action, requested_at, self.win, sent, skipped)
         if sent:
+            if decision.action != "HIT":
+                decision.reason = "空格已发送，等待画面响应"
             actual = getattr(self.win, "last_key_down_at", None)
             begin=getattr(self.win,"last_send_begin",None)
             end=getattr(self.win,"last_send_end",None)
@@ -466,6 +549,9 @@ class Runtime:
             if self.win.interrupted:
                 self.pause("按键期间收到停止信号或模拟器失焦，已释放空格并暂停", "input_cancelled")
         elif skipped in ("stale_frame", "late_dispatch", "distant_deadline"):
+            decision.reason = ("已识别画面，但截图处理超时，本次未发送空格；等待新截图"
+                               if skipped == "stale_frame" else
+                               "按键时机已过，本次未发送空格；等待下一次机会")
             if phase and self.active:
                 new = Decision(**controller.phase.plan(time.perf_counter()))
                 if new.action:
@@ -474,6 +560,7 @@ class Runtime:
                 controller.contact.motion.clear("dispatch_late")
         else:
             self.pause("按键前窗口或停止状态发生变化，已暂停", "input_cancelled")
+            decision.reason = self.pause_reason
         return sent
 
     def persist_calibration(self):

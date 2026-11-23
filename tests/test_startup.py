@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """检查用户启动路径；使用模拟窗口，不发出任何系统按键。"""
 import unittest
+import time
 from fisher.config import DEFAULTS
-from fisher.controller import Controller
+from fisher.controller import Controller, Decision
 from fisher.runtime import Runtime
 
 class FakeWindow:
@@ -12,6 +13,16 @@ class FakeWindow:
     def foreground_matches(self, hwnd): return self.focused
     def client_box(self, hwnd): return (10,20,*self.size)
     def release(self): pass
+
+class DispatchWindow(FakeWindow):
+    interrupted = False
+    last_key_down_at = last_send_begin = last_send_end = None
+    taps = 0
+    def key_down(self, key): return False
+    def tap_space(self, hwnd, hold_ms, cancelled, guard):
+        if cancelled() or not guard(): return False
+        self.taps += 1
+        return True
 
 class StartupTests(unittest.TestCase):
     def setUp(self):
@@ -100,5 +111,26 @@ class StartupTests(unittest.TestCase):
         self.r.process_controls(self.c,10)
         self.assertFalse(self.r.active)
         self.assertIsNone(self.r.pending_start_at)
+
+    def test_recognized_but_stale_cast_explains_why_nothing_was_sent(self):
+        self.r.win = DispatchWindow()
+        self.r.active = True
+        now = time.perf_counter()
+        d = Decision(action="CAST", reason="初始画面已确认，下钩一次")
+        self.assertFalse(self.r.dispatch(d, self.c, self.r.capture_box(), now - 1, now))
+        self.assertIn("截图处理超时", d.reason)
+        self.assertIn("未发送", d.reason)
+        self.assertEqual(self.r.win.taps, 0)
+        self.assertEqual(self.c.cast_count, 0)
+
+    def test_successful_cast_reports_sent_and_commits_once(self):
+        self.r.win = DispatchWindow()
+        self.r.active = True
+        now = time.perf_counter()
+        d = Decision(action="CAST")
+        self.assertTrue(self.r.dispatch(d, self.c, self.r.capture_box(), now, now))
+        self.assertIn("空格已发送", d.reason)
+        self.assertEqual(self.r.win.taps, 1)
+        self.assertEqual(self.c.cast_count, 1)
 
 if __name__ == "__main__": unittest.main()

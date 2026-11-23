@@ -11,4 +11,6 @@ TEMPLATE_DEFINITIONS = {
     "weight": ((104, 365, 122, 388), 12),
     "claim_title": ((88, 68, 248, 110), 9),
     "claim_button": ((130, 515, 166, 539), 9),
+    "claim_title_traditional": ((88, 68, 248, 110), 9),
+    "claim_button_traditional": ((130, 515, 166, 539), 9),
 }

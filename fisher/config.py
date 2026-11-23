@@ -16,7 +16,7 @@ DEFAULTS = {
     "config_version": CONFIG_VERSION,
     "timing_mode": "phase", "adaptive_latency": True, "show_preview": False,
     "calibrate_speed": False, "speed_fraction_per_s": DEFAULT_SPEED, "contact_overlap_ratio": .60,
-    "dry_run": False, "continuous_fishing": True,
+    "dry_run": False, "continuous_fishing": True, "input_test_mode": False,
     "capture_every_n_frames": 6, "emulator_type": "ldplayer",
     "toggle_hotkey": "F8", "pause_hotkey": "F9", "snapshot_hotkey": "F10",
     "input_latency_ms": 40, "latency_uncertainty_ms": 12, "key_hold_ms": 35,
@@ -43,9 +43,11 @@ def validate_config(data):
     cfg.update(data)
     if not isinstance(cfg["emulator_type"], str) or cfg["emulator_type"] not in EMULATORS:
         raise ValueError("请选择雷电模拟器或MuMu模拟器")
-    for key in ("dry_run", "continuous_fishing", "adaptive_latency", "show_preview", "calibrate_speed"):
+    for key in ("dry_run", "continuous_fishing", "adaptive_latency", "show_preview", "calibrate_speed", "input_test_mode"):
         if not isinstance(cfg[key], bool):
             raise ValueError(f"{key} 必须为 true 或 false")
+    if cfg["input_test_mode"] and cfg["dry_run"]:
+        raise ValueError("仅发送空格与仅观察不能同时启用")
     if cfg["timing_mode"] not in ("phase", "contact", "center"):
         raise ValueError("黄条策略无效")
     limits = {
@@ -106,8 +108,9 @@ def load_config(path=None):
 
 def save_config(cfg):
     cfg = validate_config(cfg)
-    # 校准请求只作用于当前监测，不在下次打开程序时自动重新校准。
+    # 校准和输入测试只作用于当前监测，不在下次打开程序时自动启用。
     cfg["calibrate_speed"] = False
+    cfg["input_test_mode"] = False
     path = DATA_ROOT / "config.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")

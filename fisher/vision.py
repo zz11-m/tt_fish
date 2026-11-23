@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from .templates import W, H, TEMPLATE_DEFINITIONS
+from .layout import LayoutMatcher
 
 LABELS = {"IDLE": "准备下钩", "WAIT": "等待上钩", "BITE": "需要拉钩",
           "TIMING": "黄条判定", "RESULT": "结果展示", "UNKNOWN": "未确认画面"}
@@ -56,12 +57,15 @@ class Detector:
             self.templates[name] = (template, box, pad)
         self.threshold = threshold
         # 收下按钮的文字会独立于标题缩放；缓存有限尺寸的白色字形，排除绿色纹理。
-        button = self.templates["claim_button"][0]
         self.claim_button_masks = tuple(
-            self.white_text(cv2.resize(button, None, fx=scale, fy=scale,
+            self.white_text(cv2.resize(self.templates[name][0], None, fx=scale, fy=scale,
                                        interpolation=cv2.INTER_AREA))
+            for name in ("claim_button", "claim_button_traditional")
             for scale in (1.0, .90, .95, 1.05, 1.10, 1.15)
         )
+        self.layout = LayoutMatcher(self.templates, self.threshold)
+        self.layout_matrix = None
+        self.input_size = None
 
     @staticmethod
     def white_text(image):
@@ -143,6 +147,31 @@ class Detector:
 
     def detect(self, image):
         img = normalize(image)
+        size = image.shape[:2]
+        if size != self.input_size:
+            self.layout_matrix = None
+            self.input_size = size
+        if self.layout_matrix is not None:
+            aligned = self.layout.apply(img, self.layout_matrix)
+            obs, frame = self.detect_aligned(aligned)
+            if obs.state != "UNKNOWN":
+                obs.scores["layout_adjusted"] = True
+                return obs, frame
+            self.layout_matrix = None
+        obs, frame = self.detect_aligned(img)
+        if obs.state != "UNKNOWN":
+            return obs, frame
+        # 只在常规识别失败时查找有限范围的控件偏移，候选必须再次通过完整状态识别。
+        for matrix, states in self.layout.candidates(img):
+            aligned = self.layout.apply(img, matrix)
+            corrected, frame = self.detect_aligned(aligned)
+            if corrected.state in states:
+                self.layout_matrix = matrix
+                corrected.scores["layout_adjusted"] = True
+                return corrected, frame
+        return obs, img
+
+    def detect_aligned(self, img):
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         scores = {}
         def score(name):
@@ -171,9 +200,12 @@ class Detector:
                       result_color=result_color, dim=dim, claim_green=claim_green, dark_edges=dark_edges)
         if claim_green > .5 and dark_edges > .65:
             claim_threshold = max(.72, self.threshold)
-            if score("claim_title") >= claim_threshold:
+            title_score = score("claim_title")
+            if title_score < claim_threshold:
+                title_score = max(title_score, score("claim_title_traditional"))
+            if title_score >= claim_threshold:
                 scores["claim_button"] = self.match_claim_button(img)
-                claim_score = min(scores["claim_title"], scores["claim_button"])
+                claim_score = min(title_score, scores["claim_button"])
                 if claim_score >= claim_threshold:
                     return Observation("RESULT", claim_score, scores=scores, variant="claim"), img
         if result_color > .45 and dim < 165 and score("weight") >= self.threshold:
